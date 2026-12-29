@@ -22,7 +22,7 @@ jobs:
           python-version: '3.10'
 
       - name: Install dependencies
-        run: pip install python-dotenv requests google-generativeai
+        run: pip install python-dotenv requests
 
       - name: Run Chat Handler
         env:

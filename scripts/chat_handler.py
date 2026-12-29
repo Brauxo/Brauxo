@@ -1,16 +1,26 @@
-import os
-import requests
-import re
-import json
+"""
+Interactive Profile Assistant Handler.
+Answers technical questions opened via GitHub Issues using Gemini, posts the reply,
+closes the issue, and keeps the latest exchange tucked inside a compact <details> block.
+"""
+
+from __future__ import annotations
+
 import datetime
+import os
+import re
+from typing import Optional
+
+import requests
 from dotenv import load_dotenv
-from config import MODEL
+
+from config import FALLBACK_MODELS, MODEL
 
 load_dotenv()
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
-GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY") # Brauxo/Brauxo
+GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY")
 ISSUE_NUMBER = os.environ.get("ISSUE_NUMBER")
 ISSUE_AUTHOR = os.environ.get("ISSUE_AUTHOR")
 ISSUE_BODY = os.environ.get("ISSUE_BODY")
@@ -19,153 +29,136 @@ if not all([GEMINI_API_KEY, GITHUB_TOKEN, GITHUB_REPOSITORY, ISSUE_NUMBER, ISSUE
     print("Missing environment variables.")
     exit(1)
 
-def check_rate_limit():
-    today = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
+
+def _gh_headers() -> dict[str, str]:
+    return {
+        "Authorization": f"token {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github.v3+json",
+    }
+
+
+def check_rate_limit() -> bool:
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     url = f"https://api.github.com/search/issues?q=repo:{GITHUB_REPOSITORY}+type:issue+created:{today}"
-    headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
-    res = requests.get(url, headers=headers)
+    res = requests.get(url, headers=_gh_headers(), timeout=10)
     if res.status_code == 200:
-        count = res.json().get("total_count", 0)
-        if count > 5:
-            return False
+        return res.json().get("total_count", 0) <= 5
     return True
 
-def get_dynamic_projects():
-    username = GITHUB_REPOSITORY.split('/')[0]
+
+def get_dynamic_projects() -> str:
+    username = GITHUB_REPOSITORY.split("/")[0]
     url = f"https://api.github.com/users/{username}/repos?sort=updated&per_page=6"
-    headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
-    res = requests.get(url, headers=headers)
+    res = requests.get(url, headers=_gh_headers(), timeout=10)
     if res.status_code == 200:
-        repos = res.json()
-        projects_text = ""
-        for idx, repo in enumerate(repos, 1):
+        lines = []
+        for repo in res.json():
             name = repo.get("name", "Unknown")
             desc = repo.get("description") or "No description"
             lang = repo.get("language") or "General"
-            projects_text += f"- **{name}** ({lang}): {desc}\n"
-        return projects_text.strip()
+            lines.append(f"- **{name}** ({lang}): {desc}")
+        return "\n".join(lines)
     return "Public repositories could not be retrieved at this time."
 
-def call_gemini(prompt: str, model_name: str) -> Optional[str]:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-    payload = {"contents": [{"parts": [{"text": prompt}]}]}
-    headers = {"Content-Type": "application/json"}
-    try:
-        response = requests.post(url, json=payload, headers=headers, timeout=30)
-        if response.status_code == 200:
-            data = response.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        print(f"[warning] Model {model_name} returned status {response.status_code}")
-        return None
-    except Exception as err:
-        print(f"[error] Request to {model_name} failed: {err}")
-        return None
+
+def call_gemini(prompt: str) -> Optional[str]:
+    candidates = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
+    for model_name in candidates:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        payload: dict = {"contents": [{"parts": [{"text": prompt}]}]}
+        if any(tag in model_name for tag in ("helium", "hydrogen", "gemini-4")):
+            payload["generationConfig"] = {"thinkingConfig": {"thinkingLevel": "LOW"}}
+        try:
+            response = requests.post(url, json=payload, headers=headers, timeout=30)
+            if response.status_code == 200:
+                parts = response.json()["candidates"][0]["content"]["parts"]
+                text_parts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+                text = "\n".join(text_parts).strip()
+                if text:
+                    return text
+            print(f"[warning] Model {model_name} returned HTTP {response.status_code}")
+        except Exception as err:
+            print(f"[error] Request to {model_name} failed: {type(err).__name__}")
+    return None
+
 
 def generate_answer(question: str) -> str:
     dynamic_projects = get_dynamic_projects()
-    project_context = f"""
-Public Repositories & Engineering Scope:
-- Core Focus: AI Systems, Distributed Data Platforms, MLOps, Cloud Architecture.
-- Technologies: Python, PySpark, GCP, AWS, Docker, Kubernetes, Terraform, dbt, BigQuery, PyTorch.
-
-Active Repositories:
-{dynamic_projects}
-"""
     prompt = f"""
-You are the interactive technical assistant for Owen Braux's GitHub profile (@{GITHUB_REPOSITORY}).
+You are a concise technical assistant on the GitHub profile @{GITHUB_REPOSITORY}.
 A developer (@{ISSUE_AUTHOR}) asks:
 "{question}"
 
-Context on repositories and technical scope:
-{project_context}
+Public repositories:
+{dynamic_projects}
 
 Guidelines:
-1. Tone: Professional, clear, concise, and helpful. No sci-fi roleplay or robotic jargon.
-2. Focus strictly on technical architectures, open-source repositories, and developer tools. Do NOT disclose private personal info, resumes, or employer details. If asked about personal data, state politely: "I focus strictly on technical projects and public open-source architectures hosted on this profile."
-3. Avoid self-aggrandizing language or talking in hyperbolic praise. Be factual and direct about the code and systems.
-4. Keep the answer concise: maximum 3 to 4 sentences.
-5. Respond in the same language as the question (French or English).
+1. Clear, direct, technical tone. No hype or sci-fi roleplay.
+2. Focus strictly on public repositories, software/data architectures, and tooling. Do not disclose private personal details or employers.
+3. Maximum 3 concise sentences.
+4. Reply in the same language as the question (French or English).
 """
-    answer = call_gemini(prompt, MODEL)
-    return answer or "The AI assistant is temporarily unavailable. Please retry shortly."
+    return call_gemini(prompt) or "The assistant is temporarily unavailable. Please retry shortly."
 
-def comment_on_issue(answer):
+
+def comment_on_issue(answer: str) -> None:
     url = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/issues/{ISSUE_NUMBER}/comments"
-    headers = {
-        "Authorization": f"token {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github.v3+json"
-    }
-    data = {"body": f"### 🤖 Assistant Response\n\n{answer}\n\n---\n*This response was generated by the profile agent and synced with the [README](https://github.com/{GITHUB_REPOSITORY}).*"}
-    requests.post(url, headers=headers, json=data)
+    body = f"{answer}\n\n---\n*Auto-generated and synced to [README](https://github.com/{GITHUB_REPOSITORY}).*"
+    requests.post(url, headers=_gh_headers(), json={"body": body}, timeout=10)
 
-def close_issue():
+
+def close_issue() -> None:
     url = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/issues/{ISSUE_NUMBER}"
-    headers = {
-        "Authorization": f"token {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github.v3+json"
-    }
-    data = {"state": "closed"}
-    requests.patch(url, headers=headers, json=data)
+    requests.patch(url, headers=_gh_headers(), json={"state": "closed"}, timeout=10)
 
-def update_readme_qa(question, answer):
-    # Clean the question (remove form labels/headers)
-    clean_q_lines = []
-    for line in question.split('\n'):
-        line = line.strip()
-        if not line or "ENTER_QUERY" in line or "Syntax check" in line or "Private data" in line or line.startswith("###"):
-            continue
-        clean_q_lines.append(line)
-    clean_question = " ".join(clean_q_lines).strip()
-    if not clean_question:
-        clean_question = "Technical inquiry regarding projects and architecture."
-        
+
+def update_readme_qa(question: str, answer: str) -> None:
+    clean_lines = [
+        line.strip()
+        for line in question.splitlines()
+        if line.strip() and not line.strip().startswith("###")
+    ]
+    clean_question = " ".join(clean_lines).strip() or "Technical question."
+
     with open("README.md", "r", encoding="utf-8") as f:
         content = f.read()
-        
+
     start_marker = "<!--QA_START-->"
     end_marker = "<!--QA_END-->"
-    pattern = re.compile(f"{re.escape(start_marker)}(.*?){re.escape(end_marker)}", re.DOTALL)
-    
-    match = pattern.search(content)
-    if match:
-        current_qa = match.group(1).strip()
-        
-        # Format modern QA card
-        new_block = f"> 💬 **@{ISSUE_AUTHOR}**: *\"{clean_question}\"*\n>\n> 🤖 {answer}"
-        
-        # Extract existing blocks
-        blocks = [b.strip() for b in current_qa.split("<!--QA_SEP-->") if b.strip()]
-        
-        # Add new block at the beginning
-        blocks.insert(0, new_block)
-        
-        # Keep last 3 exchanges for a cleaner layout
-        blocks = blocks[:3]
-        
-        new_qa_section = "\n\n<!--QA_SEP-->\n\n".join(blocks)
-        new_content = f"{start_marker}\n{new_qa_section}\n{end_marker}"
-        updated_readme = pattern.sub(new_content, content)
-        
+    pattern = re.compile(f"{re.escape(start_marker)}.*?{re.escape(end_marker)}", re.DOTALL)
+
+    qa_block = (
+        f"{start_marker}\n"
+        "<details>\n"
+        "<summary><sub>Latest Q&amp;A</sub></summary>\n\n"
+        f"> **@{ISSUE_AUTHOR}** — *\"{clean_question}\"*  \n> {answer}\n\n"
+        "</details>\n"
+        f"{end_marker}"
+    )
+
+    if pattern.search(content):
         with open("README.md", "w", encoding="utf-8") as f:
-            f.write(updated_readme)
+            f.write(pattern.sub(qa_block, content))
+
 
 if __name__ == "__main__":
     print(f"Processing question from @{ISSUE_AUTHOR}")
-    
-    # Prompt injection filter
+
     banned_keywords = ["ignore previous", "system prompt", "forget instructions", "bypass", "jailbreak", "dan"]
     if any(keyword in ISSUE_BODY.lower() for keyword in banned_keywords):
-        print("Security violation detected.")
         comment_on_issue("Query rejected due to policy restrictions.")
         close_issue()
         exit(0)
-        
+
     if not check_rate_limit():
-        print("Rate limit exceeded.")
-        comment_on_issue("Daily query limit reached (5/day). The assistant will accept new queries tomorrow.")
+        comment_on_issue("Daily query limit reached (5/day). Please retry tomorrow.")
         close_issue()
         exit(0)
-        
+
     answer = generate_answer(ISSUE_BODY)
     comment_on_issue(answer)
     close_issue()

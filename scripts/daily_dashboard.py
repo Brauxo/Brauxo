@@ -1,265 +1,384 @@
 """
-Autonomous Daily Radar Engine.
-Fetches ecosystem telemetry (HackerNews, GitHub activity, Open-Meteo weather),
-and synthesizes an objective, high-signal systems engineering briefing with Gemini.
+Daily Signal Engine.
+Fetches top HackerNews engineering discussions concurrently, deduplicates against
+the previous README snapshot, and uses Gemini structured JSON output to curate
+three high-signal, clickable links into a minimal README.md.
 """
 
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
 
-from config import MODEL
+from config import FALLBACK_MODELS, MODEL
 
 load_dotenv()
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
-USERNAME = "Brauxo"
+README_PATH = "README.md"
+ASK_URL = "https://github.com/Brauxo/Brauxo/issues/new?template=ask-ai.yml"
+HN_API = "https://hacker-news.firebaseio.com/v0"
+PARIS_WEATHER_URL = (
+    "https://api.open-meteo.com/v1/forecast"
+    "?latitude=48.8566&longitude=2.3522"
+    "&current=temperature_2m,weather_code"
+    "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+    "&timezone=Europe%2FParis"
+)
+PARIS_AQI_URL = (
+    "https://air-quality-api.open-meteo.com/v1/air-quality"
+    "?latitude=48.8566&longitude=2.3522"
+    "&current=european_aqi"
+    "&timezone=Europe%2FParis"
+)
+
+WMO_LABELS: dict[int, str] = {
+    0: "Clear",
+    1: "Mostly clear",
+    2: "Partly cloudy",
+    3: "Overcast",
+    45: "Fog",
+    48: "Rime fog",
+    51: "Drizzle",
+    53: "Drizzle",
+    55: "Heavy drizzle",
+    61: "Light rain",
+    63: "Rain",
+    65: "Heavy rain",
+    71: "Light snow",
+    73: "Snow",
+    75: "Heavy snow",
+    80: "Showers",
+    81: "Showers",
+    82: "Heavy showers",
+    95: "Thunderstorm",
+}
 
 if not GEMINI_API_KEY:
     print("[error] GEMINI_API_KEY is not set.")
     exit(1)
 
-WMO_WEATHER_MAP: dict[int, tuple[str, str]] = {
-    0: ("☀️", "Clear sky"),
-    1: ("🌤️", "Mainly clear"),
-    2: ("⛅", "Partly cloudy"),
-    3: ("☁️", "Overcast"),
-    45: ("🌫️", "Foggy"),
-    48: ("🌫️", "Rime fog"),
-    51: ("🌦️", "Light drizzle"),
-    53: ("🌧️", "Moderate drizzle"),
-    55: ("🌧️", "Dense drizzle"),
-    61: ("🌦️", "Slight rain"),
-    63: ("🌧️", "Moderate rain"),
-    65: ("🌧️", "Heavy rain"),
-    71: ("🌨️", "Light snow"),
-    73: ("🌨️", "Moderate snow"),
-    75: ("❄️", "Heavy snow"),
-    80: ("🌦️", "Rain showers"),
-    81: ("🌧️", "Heavy showers"),
-    82: ("⛈️", "Violent showers"),
-    95: ("⛈️", "Thunderstorm"),
-}
+
+@dataclass(frozen=True)
+class Story:
+    title: str
+    url: str
+    score: int
+    comments: int
 
 
 @dataclass(frozen=True)
-class WeatherTelemetry:
-    temp: float
-    feels_like: float
-    temp_min: float
-    temp_max: float
-    humidity: int
-    wind_speed: float
-    condition: str
-    icon: str
-
-    def format_line(self) -> str:
-        return (
-            f"{self.icon} **{self.temp:.1f}°C** "
-            f"({self.temp_min:.1f}°C / {self.temp_max:.1f}°C) · "
-            f"{self.condition} · 💧 {self.humidity}% · 💨 {self.wind_speed:.0f} km/h"
-        )
+class DigestItem:
+    title: str
+    url: str
+    summary: str
 
 
-def get_weather(session: requests.Session) -> WeatherTelemetry:
-    """Fetch current and daily weather metrics for Paris from Open-Meteo."""
-    fallback = WeatherTelemetry(
-        temp=19.0, feels_like=19.0, temp_min=15.0, temp_max=22.0,
-        humidity=65, wind_speed=10.0, condition="Moderate", icon="⛅"
-    )
-    url = (
-        "https://api.open-meteo.com/v1/forecast"
-        "?latitude=48.8566&longitude=2.3522"
-        "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
-        "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-        "&timezone=Europe%2FParis"
-    )
+def _extract_previous_urls(path: str = README_PATH) -> set[str]:
+    """Read URLs already shown in the current README dashboard to avoid daily repeats."""
+    if not os.path.exists(path):
+        return set()
+    with open(path, "r", encoding="utf-8") as f:
+        content = f.read()
+    match = re.search(r"<!--AI_DASHBOARD_START-->(.*?)<!--AI_DASHBOARD_END-->", content, re.DOTALL)
+    if not match:
+        return set()
+    return set(re.findall(r"\]\((https?://[^)\s]+)\)", match.group(1)))
+
+
+def _fetch_hn_item(story_id: int) -> Optional[Story]:
     try:
-        resp = session.get(url, timeout=6)
+        resp = requests.get(f"{HN_API}/item/{story_id}.json", timeout=5)
         if not resp.ok:
-            return fallback
+            return None
+        item = resp.json()
+        if not item or item.get("type") != "story" or not item.get("title"):
+            return None
+        url = item.get("url") or f"https://news.ycombinator.com/item?id={story_id}"
+        return Story(
+            title=item["title"].strip(),
+            url=url.strip(),
+            score=int(item.get("score") or 0),
+            comments=int(item.get("descendants") or 0),
+        )
+    except Exception:
+        return None
 
+
+def fetch_hn_stories(limit: int = 25, excluded_urls: set[str] | None = None) -> list[Story]:
+    """Fetch top HackerNews stories concurrently and drop previously featured URLs."""
+    excluded = excluded_urls or set()
+    try:
+        resp = requests.get(f"{HN_API}/topstories.json", timeout=8)
+        if not resp.ok:
+            return []
+        story_ids = resp.json()[:limit]
+    except Exception as err:
+        print(f"[warning] HackerNews index fetch failed: {err}")
+        return []
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_fetch_hn_item, story_ids))
+
+    fresh = [s for s in results if s is not None and s.url not in excluded]
+    if len(fresh) >= 3:
+        return fresh
+    return [s for s in results if s is not None]
+
+
+def call_gemini_json(session: requests.Session, prompt: str) -> tuple[Optional[list[dict]], str]:
+    """Call Gemini with JSON response mode and cascading model fallback."""
+    candidates = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
+    for model_name in candidates:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        gen_config: dict = {
+            "responseMimeType": "application/json",
+            "temperature": 0.2,
+        }
+        if any(tag in model_name for tag in ("helium", "hydrogen", "gemini-4")):
+            gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": gen_config,
+        }
+        try:
+            print(f"[info] Calling {model_name}...", flush=True)
+            resp = session.post(url, json=payload, headers=headers, timeout=30)
+            if not resp.ok:
+                print(f"[warning] Model {model_name} returned HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
+                continue
+            parts = resp.json()["candidates"][0]["content"]["parts"]
+            text_parts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+            raw_text = "\n".join(text_parts).strip()
+            raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError:
+                match = re.search(r"\[.*\]", raw_text, re.DOTALL)
+                if not match:
+                    print(f"[warning] Model {model_name} non-JSON preview: {raw_text[:160]!r}", flush=True)
+                    continue
+                parsed = json.loads(match.group(0))
+            if isinstance(parsed, list) and len(parsed) >= 1:
+                print(f"[success] Structured digest received from {model_name}", flush=True)
+                return parsed, model_name
+            print(f"[warning] Model {model_name} returned unexpected JSON shape", flush=True)
+        except Exception as err:
+            print(f"[warning] Model {model_name} failed: {type(err).__name__}", flush=True)
+
+    return None, MODEL
+
+
+def curate_digest(session: requests.Session, stories: list[Story]) -> tuple[list[DigestItem], str]:
+    """Select the 3 most relevant engineering/AI/data/infra stories with one-line summaries."""
+    if not stories:
+        return [], MODEL
+
+    valid_urls = {s.url for s in stories}
+    feed_lines = "\n".join(
+        f"- [{s.score} pts | {s.comments} comments] {s.title} | {s.url}"
+        for s in stories
+    )
+
+    prompt = f"""Select the 3 most valuable HackerNews stories for a software/data/AI systems engineer from the list below.
+Prefer: distributed systems, databases, AI/ML engineering, developer tooling, cloud/infra, security, performance, Linux/hardware.
+Avoid: politics, lifestyle, clickbait, drama, funding gossip.
+
+Return ONLY a JSON array of exactly 3 objects with these keys:
+- "title": concise, clean title (max 80 chars, no clickbait)
+- "url": exact URL copied verbatim from the list below
+- "summary": one crisp, factual English sentence (max 20 words) explaining what it is or why it matters. No buzzwords, no hype, no first person.
+
+Stories:
+{feed_lines}
+"""
+
+    parsed, used_model = call_gemini_json(session, prompt)
+    items: list[DigestItem] = []
+
+    if parsed:
+        for entry in parsed:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title", "")).strip()
+            url = str(entry.get("url", "")).strip()
+            summary = str(entry.get("summary", "")).strip().replace("\n", " ")
+            if title and url in valid_urls and summary:
+                items.append(DigestItem(title=title, url=url, summary=summary))
+            if len(items) == 3:
+                break
+
+    if not items:
+        # Deterministic fallback: top 3 stories by score when Gemini is unreachable
+        top = sorted(stories, key=lambda s: s.score, reverse=True)[:3]
+        items = [
+            DigestItem(title=s.title, url=s.url, summary=f"{s.score} points · {s.comments} comments on HackerNews.")
+            for s in top
+        ]
+        used_model = "hn-top"
+
+    return items, used_model
+
+
+def _temp_color(temp_c: float) -> str:
+    """Return hex badge color from cold blue to hot red."""
+    if temp_c < 5:
+        return "2563eb"  # Cold blue
+    if temp_c < 12:
+        return "0284c7"  # Cool blue
+    if temp_c < 18:
+        return "0d9488"  # Mild teal
+    if temp_c < 24:
+        return "d97706"  # Warm orange
+    return "dc2626"      # Hot red
+
+
+def _aqi_status_and_color(aqi: int) -> tuple[str, str]:
+    """Return (label, hex_color) from European AQI (green -> orange -> red)."""
+    if aqi <= 40:
+        return ("Good" if aqi <= 20 else "Fair"), "16a34a"
+    if aqi <= 60:
+        return "Moderate", "ea580c"
+    return ("Poor" if aqi <= 80 else "Bad"), "dc2626"
+
+
+def fetch_weather(session: requests.Session) -> Optional[tuple[str, str]]:
+    """Fetch concise Paris weather summary and temperature-based hex color."""
+    try:
+        resp = session.get(PARIS_WEATHER_URL, timeout=6)
+        if not resp.ok:
+            return None
         data = resp.json()
         current = data.get("current", {})
         daily = data.get("daily", {})
 
-        wmo_code = current.get("weather_code", 0)
-        icon, condition = WMO_WEATHER_MAP.get(wmo_code, ("⛅", "Clear"))
+        temp = round(current["temperature_2m"])
+        t_min = round(daily["temperature_2m_min"][0])
+        t_max = round(daily["temperature_2m_max"][0])
+        rain = int(daily.get("precipitation_probability_max", [0])[0] or 0)
+        condition = WMO_LABELS.get(int(current.get("weather_code", 0)), "Cloudy")
 
-        return WeatherTelemetry(
-            temp=current.get("temperature_2m", fallback.temp),
-            feels_like=current.get("apparent_temperature", fallback.feels_like),
-            temp_min=daily.get("temperature_2m_min", [fallback.temp_min])[0],
-            temp_max=daily.get("temperature_2m_max", [fallback.temp_max])[0],
-            humidity=current.get("relative_humidity_2m", fallback.humidity),
-            wind_speed=current.get("wind_speed_10m", fallback.wind_speed),
-            condition=condition,
-            icon=icon,
-        )
+        parts = [f"{temp}°C ({t_min}–{t_max}°C)", condition]
+        if rain >= 20:
+            parts.append(f"Rain {rain}%")
+        return " · ".join(parts), _temp_color(current["temperature_2m"])
     except Exception as err:
-        print(f"[warning] Open-Meteo fetch failed: {err}")
-        return fallback
+        print(f"[warning] Open-Meteo fetch failed: {type(err).__name__}")
+        return None
 
 
-def get_hn_news(session: requests.Session, limit: int = 8) -> str:
-    """Fetch top tech discussions from HackerNews."""
+def fetch_air_quality(session: requests.Session) -> Optional[tuple[str, str]]:
+    """Fetch Paris European AQI and semantic color (green / orange / red)."""
     try:
-        resp = session.get("https://hacker-news.firebaseio.com/v0/topstories.json", timeout=6)
+        resp = session.get(PARIS_AQI_URL, timeout=6)
         if not resp.ok:
-            return "Frontier AI and distributed systems updates."
-
-        story_ids = resp.json()[:limit]
-        stories: list[str] = []
-        for sid in story_ids:
-            item_resp = session.get(f"https://hacker-news.firebaseio.com/v0/item/{sid}.json", timeout=4)
-            if item_resp.ok:
-                item = item_resp.json()
-                if item and "title" in item:
-                    stories.append(f"- {item['title']} ({item.get('url', 'https://news.ycombinator.com')})")
-
-        return "\n".join(stories) if stories else "Frontier AI and distributed systems updates."
+            return None
+        aqi_val = resp.json().get("current", {}).get("european_aqi")
+        if aqi_val is None:
+            return None
+        aqi = int(round(aqi_val))
+        label, color = _aqi_status_and_color(aqi)
+        return f"{label} ({aqi})", color
     except Exception as err:
-        print(f"[warning] HackerNews fetch failed: {err}")
-        return "Ecosystem discussions synchronized."
-
-
-def get_github_activity(session: requests.Session) -> str:
-    """Fetch recent public push events for the user."""
-    if not GITHUB_TOKEN:
-        return "Telemetry live"
-    try:
-        headers = {
-            "Authorization": f"token {GITHUB_TOKEN}",
-            "Accept": "application/vnd.github.v3+json",
-        }
-        resp = session.get(f"https://api.github.com/users/{USERNAME}/events/public", headers=headers, timeout=6)
-        if resp.ok:
-            events = resp.json()
-            pushes = sum(1 for e in events if e.get("type") == "PushEvent")
-            return f"{pushes} recent pushes detected"
-        return "Active"
-    except Exception as err:
-        print(f"[warning] GitHub activity fetch failed: {err}")
-        return "Active"
-
-
-def call_gemini(session: requests.Session, prompt: str, model_name: str) -> Optional[str]:
-    """Invoke Gemini generateContent endpoint with error handling."""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-    payload = {"contents": [{"parts": [{"text": prompt}]}]}
-    try:
-        resp = session.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=30)
-        if resp.ok:
-            data = resp.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        print(f"[warning] Model {model_name} returned status {resp.status_code}")
-        return None
-    except Exception as err:
-        print(f"[error] Request to {model_name} failed: {err}")
+        print(f"[warning] Open-Meteo AQI fetch failed: {type(err).__name__}")
         return None
 
 
-def generate_briefing(session: requests.Session, news: str, weather: WeatherTelemetry, activity: str) -> str:
-    """Generate the markdown dashboard section using Gemini with cascading fallback."""
-    prompt = f"""
-You are an autonomous AI curator embedded in an engineering GitHub profile focused on AI Systems, Distributed Data Platforms, and Cloud Infrastructure.
+def _badge_escape(text: str) -> str:
+    """Escape text for shields.io static badge path segments."""
+    doubled = text.replace("-", "--").replace("_", "__")
+    return quote(doubled, safe="")
 
-Context Feeds:
-[HackerNews Top Tech Stories]:
-{news}
 
-Task:
-Produce a 2-part engineering digest:
-1. [ECOSYSTEM_PULSE]: 1 to 2 sentences summarizing the most significant engineering breakthrough, model release, or developer tool discussion from the feed.
-2. [ARCHITECTURAL_INSIGHT]: 1 to 2 sentences analyzing the broader architectural impact (e.g. data platform scaling, latency, streaming pipelines, or compute efficiency).
-
-Strict Rules:
-- DO NOT mention any personal names.
-- DO NOT write in first person ("I", "my").
-- Maintain a senior, technical, objective engineering tone.
-- Format exactly with these two section tags:
-[ECOSYSTEM_PULSE]
-<1-2 sentences>
-
-[ARCHITECTURAL_INSIGHT]
-<1-2 sentences>
-"""
-    print(f"[info] Synthesizing digest with {MODEL}...")
-    ai_raw = call_gemini(session, prompt, MODEL)
-    if ai_raw:
-        print(f"[success] Response received from {MODEL}")
-    else:
-        print(f"[warning] {MODEL} did not return valid text, using baseline summary")
-
-    pulse_text = "Vectorized query execution and specialized accelerator pipelines continue to redefine high-throughput data processing."
-    insight_text = "Modern data architectures prioritize decoupling storage from compute to ensure cost efficiency and sub-second query performance at petabyte scale."
-
-    if ai_raw:
-        pulse_match = re.search(r"\[ECOSYSTEM_PULSE\]\s*(.*?)(?=\[ARCHITECTURAL_INSIGHT\]|$)", ai_raw, re.DOTALL)
-        insight_match = re.search(r"\[ARCHITECTURAL_INSIGHT\]\s*(.*)", ai_raw, re.DOTALL)
-        if pulse_match and pulse_match.group(1).strip():
-            pulse_text = pulse_match.group(1).strip()
-        if insight_match and insight_match.group(1).strip():
-            insight_text = insight_match.group(1).strip()
-
+def render_dashboard(
+    items: list[DigestItem],
+    used_model: str,
+    weather: Optional[tuple[str, str]] = None,
+    air_quality: Optional[tuple[str, str]] = None,
+) -> str:
     current_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    badge_date = current_date.replace("-", "--")
+    badge_date = _badge_escape(current_date)
+    badge_model = _badge_escape(used_model)
 
-    match = re.search(r"gemini-(\d+(?:\.\d+)?)", MODEL)
-    badge_version = match.group(1) if match else "Flash"
+    lines = [
+        '<div align="center">',
+        f'  <img src="https://img.shields.io/badge/Daily%20Signal-{badge_date}-0f172a?style=flat-square" alt="Date" />',
+        f'  <img src="https://img.shields.io/badge/model-{badge_model}-6366f1?style=flat-square" alt="Model" />',
+    ]
+    if weather:
+        w_text, w_color = weather
+        lines.append(
+            f'  <img src="https://img.shields.io/badge/Paris-{_badge_escape(w_text)}-{w_color}?style=flat-square" alt="Paris Weather" />'
+        )
+    if air_quality:
+        a_text, a_color = air_quality
+        lines.append(
+            f'  <img src="https://img.shields.io/badge/Air-{_badge_escape(a_text)}-{a_color}?style=flat-square" alt="Paris Air Quality" />'
+        )
+    lines.extend([
+        f'  <a href="{ASK_URL}"><img src="https://img.shields.io/badge/Q%26A-Open%20Issue-475569?style=flat-square&logo=github&logoColor=white" alt="Ask a question" /></a>',
+        "</div>",
+        "",
+        "<br>",
+        "",
+    ])
 
-    return f"""
-<div align="center">
-  <img src="https://img.shields.io/badge/Agent-Autonomous-10b981?style=flat-square&logo=githubactions&logoColor=white" />
-  <img src="https://img.shields.io/badge/Engine-Gemini%20{badge_version}-6366f1?style=flat-square&logo=google-gemini&logoColor=white" />
-  <img src="https://img.shields.io/badge/Sync-{badge_date}-475569?style=flat-square&logo=git&logoColor=white" />
-</div>
+    if not items:
+        lines.append("> *HackerNews feed temporarily unavailable — weather and air quality updated.*")
+    else:
+        for idx, item in enumerate(items, 1):
+            lines.append(f"> **{idx}. [{item.title}]({item.url})**  ")
+            lines.append(f"> {item.summary}")
+            if idx < len(items):
+                lines.append(">")
 
-<br>
-
-> 📍 **Paris**: {weather.format_line()} &nbsp;|&nbsp; ⚡ **GitHub**: {activity}  
->
-> **Ecosystem Pulse**  
-> {pulse_text}
->
-> **Architectural Perspective**  
-> {insight_text}
-""".strip()
+    return "\n".join(lines)
 
 
-def update_readme(briefing: str, path: str = "README.md") -> None:
-    """Inject updated briefing content into README markers."""
+def update_readme(dashboard_md: str, path: str = README_PATH) -> None:
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
 
     pattern = re.compile(r"<!--AI_DASHBOARD_START-->.*?<!--AI_DASHBOARD_END-->", re.DOTALL)
-    new_content = f"<!--AI_DASHBOARD_START-->\n{briefing}\n<!--AI_DASHBOARD_END-->"
+    replacement = f"<!--AI_DASHBOARD_START-->\n{dashboard_md}\n<!--AI_DASHBOARD_END-->"
+
+    if pattern.search(content):
+        updated = pattern.sub(replacement, content)
+    else:
+        updated = replacement + "\n\n" + content
 
     with open(path, "w", encoding="utf-8") as f:
-        f.write(pattern.sub(new_content, content))
+        f.write(updated)
 
 
 def main() -> None:
-    print("[start] Autonomous Daily Radar synchronization...")
+    print("[start] Daily Signal synchronization...")
+    previous_urls = _extract_previous_urls()
+    stories = fetch_hn_stories(limit=25, excluded_urls=previous_urls)
+    print(f"[info] Fetched {len(stories)} candidate HN stories ({len(previous_urls)} excluded).")
+
     with requests.Session() as session:
-        weather = get_weather(session)
-        activity = get_github_activity(session)
-        news = get_hn_news(session)
+        weather = fetch_weather(session)
+        air_quality = fetch_air_quality(session)
+        items, used_model = curate_digest(session, stories)
 
-        print("[info] Synthesizing digest with Gemini...")
-        briefing = generate_briefing(session, news, weather, activity)
-
-        print("[info] Writing updates to README.md...")
-        update_readme(briefing)
-        print("[success] Synchronization completed.")
+    dashboard = render_dashboard(items, used_model, weather, air_quality)
+    update_readme(dashboard)
+    print(f"[success] README updated with {len(items)} items using {used_model}.")
 
 
 if __name__ == "__main__":
