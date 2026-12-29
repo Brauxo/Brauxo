@@ -157,7 +157,7 @@ def call_gemini_json(session: requests.Session, prompt: str) -> tuple[Optional[l
         }
         try:
             print(f"[info] Calling {model_name}...", flush=True)
-            resp = session.post(url, json=payload, headers=headers, timeout=30)
+            resp = session.post(url, json=payload, headers=headers, timeout=120)
             if not resp.ok:
                 print(f"[warning] Model {model_name} returned HTTP {resp.status_code}: {resp.text[:160]}", flush=True)
                 continue
